@@ -1,0 +1,12 @@
+.venv*/
+proteomics/.runtime/
+__pycache__/
+*.py[cod]
+.DS_Store
+PXD*_analysis/
+PXD*_raw_reanalysis/
+PXD*_melanoma_metastasis_ecm/
+PXD*_proteomics*/
+public_demo_*/
+results/
+*.log

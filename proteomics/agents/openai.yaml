@@ -1,0 +1,4 @@
+interface:
+  display_name: "蛋白组学分析"
+  short_description: "适用于多种研究方向的蛋白组质控、差异分析、通路富集与中文报告"
+  default_prompt: "Use $proteomics to analyze my quantitative proteomics matrix and generate complete figures, CSV tables, and a Chinese report."
