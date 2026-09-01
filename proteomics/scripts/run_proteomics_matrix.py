@@ -296,6 +296,8 @@ def main():
     parser.add_argument("--log2fc", type=float, default=1.0); parser.add_argument("--min-observed", type=int, default=3)
     parser.add_argument("--organism", default="hsapiens")
     parser.add_argument("--scientific-question", help="User-declared biological question; shown first in the integrated report")
+    parser.add_argument("--report-language", choices=["zh", "en"], default="zh",
+                        help="Language of report.html; tables and figure filenames remain language-neutral")
     parser.add_argument("--focus-protein", action="append", default=[], help="User-requested gene/protein symbol; may be repeated")
     parser.add_argument("--topic", choices=["none", *TOPIC_PATTERNS], default="none", help="Legacy single topic option")
     parser.add_argument("--data-module", choices=DATA_MODULES, default="global")
@@ -648,7 +650,7 @@ def main():
         candidate_table = candidate_table.assign(_order=order).sort_values(["_order", "fdr_bh"]).drop(columns="_order")
     save_csv(candidate_table, tables / "candidate_validation_priorities.csv")
 
-    print("[7/7] Manifest and Chinese report", flush=True)
+    print("[7/7] Manifest and HTML report", flush=True)
     manifest = pd.DataFrame([
         ("01_quantified_proteins.png", "QC", "Quantified proteins per sample"), ("02_missingness.png", "QC", "Per-sample missingness"),
         ("03_abundance_boxplot.png", "QC", "Abundance distributions by sample"), ("04_abundance_density.png", "QC", "Density of log2 abundance"),
@@ -883,6 +885,45 @@ def main():
 <h3>实验设计与验证注意事项</h3><p>{html.escape(validation_advice)} 内参应先验证稳定性，或采用总蛋白归一化。</p><div class='note'><b>推荐结论表述：</b>这些蛋白是本数据支持的优先验证候选，不是已经证实的致病因子、诊断标志物或治疗靶点。</div>
 <h2>八、逐图说明</h2>{figure_html}
 <h2>九、结论边界与下一步</h2><div class='warn'>本报告支持蛋白丰度与分组的关联，不证明因果关系、诊断价值或治疗效果。组织蛋白组不能直接推断细胞比例；PTM富集蛋白表不能替代修饰肽段和位点分析。建议在独立队列中验证候选蛋白，并优先复核缺失率高或PCA偏离的样本。</div>"""
+    if args.report_language == "en":
+        def english_protein_rows(frame, n=8):
+            rows = []
+            for item in frame.sort_values(["fdr_bh", "p_value"]).head(n).itertuples():
+                rows.append(
+                    f"<tr><td>{html.escape(str(item.gene or item.accession))}</td><td>{item.log2FC_case_vs_control:+.2f}</td>"
+                    f"<td>{2 ** item.log2FC_case_vs_control:.2f}</td><td>{item.fdr_bh:.3g}</td>"
+                    f"<td>{int(item.case_observed)}/{int(item.control_observed)}</td></tr>"
+                )
+            return "".join(rows) or "<tr><td colspan='5'>No strict proteins in this direction.</td></tr>"
+
+        english_pathway_rows = []
+        for item in complete_pathways.sort_values("p_value").itertuples() if not complete_pathways.empty else []:
+            english_pathway_rows.append(
+                f"<tr><td>{html.escape(str(item.direction))}</td><td>{html.escape(str(item.source).replace('REAC', 'Reactome'))}</td>"
+                f"<td>{html.escape(str(item.name))}</td><td>{item.p_value:.3g}</td><td>{int(item.intersection_size)}</td></tr>"
+            )
+        english_candidate_rows = []
+        for item in candidate_table.itertuples() if not candidate_table.empty else []:
+            english_candidate_rows.append(
+                f"<tr><td>{html.escape(str(item.priority))}</td><td>{html.escape(str(item.gene))}</td>"
+                f"<td>{item.log2FC_case_vs_control:+.2f}</td><td>{2 ** item.log2FC_case_vs_control:.2f}</td>"
+                f"<td>{item.fdr_bh:.3g}</td><td>{item.leave_one_case_out_log2FC_min:.2f} to {item.leave_one_case_out_log2FC_max:.2f}</td></tr>"
+            )
+        english_figure_html = "".join(
+            f"<section class='figure'><h3>{html.escape(row.file)}</h3><p>{html.escape(row.scope)}</p><img src='figures/{row.file}' alt='{html.escape(row.file)}'></section>"
+            for row in manifest.itertuples()
+        )
+        report = f"""<!doctype html><meta charset='utf-8'><title>Quantitative Proteomics Report</title><style>body{{font-family:Arial,sans-serif;max-width:1100px;margin:40px auto;line-height:1.65;color:#222}}img{{max-width:100%;margin:12px 0}}table{{border-collapse:collapse;width:100%;margin:14px 0 24px}}td,th{{padding:8px;border:1px solid #ddd;text-align:left;vertical-align:top}}th{{background:#f3f3f3}}.card{{display:inline-block;background:#f5f8fb;border:1px solid #d9e1ea;padding:14px;margin:4px;min-width:130px}}.card b{{font-size:24px;color:#2563a6}}.note{{background:#eef6ff;padding:14px;border-left:5px solid #4472C4}}.warn{{background:#fff3cd;padding:14px;border-left:5px solid #e0a800}}.figure{{margin:30px 0;padding-top:8px;border-top:1px solid #ddd}}</style>
+<h1>Quantitative Proteomics Report</h1><p>Generated: {date.today()} | Contrast: <b>{html.escape(args.case_label)} vs {html.escape(args.control_label)}</b></p>
+<h2>Research question</h2><p>{html.escape(declared_question)}</p>
+<div class='card'><b>{len(result)}</b><br>tested proteins</div><div class='card'><b>{len(fdr_table)}</b><br>FDR-significant proteins</div><div class='card'><b>{len(strict)}</b><br>strict differential proteins</div><div class='card'><b>{len(higher)} / {len(lower)}</b><br>higher / lower in {html.escape(args.case_label)}</div>
+<h2>Plain-language interpretation</h2><p>Protein abundance is a mass-spectrometry estimate of relative protein amount. A positive log2 fold change (log2FC) means higher abundance in {html.escape(args.case_label)}; +1 is approximately a two-fold increase. P values are adjusted with Benjamini–Hochberg false discovery rate (FDR). Strict differential proteins pass FDR &lt; {args.fdr} and |log2FC| ≥ {args.log2fc}; FDR-only and ranked-prefix analyses are exploratory layers.</p>
+<h2>Study design, filters, and quality control</h2><table><tr><th>Item</th><th>Value</th></tr><tr><td>Input records</td><td>{len(raw)}</td></tr><tr><td>Tested proteins</td><td>{len(result)}</td></tr><tr><td>Excluded records</td><td>{len(excluded)}</td></tr><tr><td>Case / control samples</td><td>{len(case)} / {len(control)}</td></tr><tr><td>Model</td><td>Independent-samples Welch t test on log2 abundance; BH FDR correction</td></tr><tr><td>Observation filter</td><td>At least {args.min_observed} observed samples in each group</td></tr></table><p>Highest missingness: <b>{html.escape(str(worst['sample']))}</b> ({worst['missing_percent']:.1f}%). Samples above 30% missingness: {html.escape(warning)}. PCA centroid separation / mean within-group distance: {separation_ratio:.2f}. This flags heterogeneity; no sample is removed automatically.</p>
+<h2>Key strict differential proteins</h2><h3>Higher in {html.escape(args.case_label)}</h3><table><tr><th>Gene</th><th>log2FC</th><th>Case/control ratio</th><th>BH FDR</th><th>Observed case/control</th></tr>{english_protein_rows(higher)}</table><h3>Lower in {html.escape(args.case_label)}</h3><table><tr><th>Gene</th><th>log2FC</th><th>Case/control ratio</th><th>BH FDR</th><th>Observed case/control</th></tr>{english_protein_rows(lower)}</table>
+<h2>Pathway evidence</h2><p>GO Biological Process/Molecular Function/Cellular Component, KEGG, and Reactome over-representation analyses use all tested mapped proteins as the background. Enrichment is hypothesis-generating: database membership does not demonstrate pathway activity or causality.</p><table><tr><th>Direction</th><th>Database</th><th>Term</th><th>Adjusted P</th><th>Matched proteins</th></tr>{''.join(english_pathway_rows) or "<tr><td colspan='5'>No strict ORA terms returned.</td></tr>"}</table><p>Complete higher/lower, exploratory, and ranked-prefix tables are in <code>tables/</code>. Ranked-prefix analysis examines the leading 10%, 20%, and 30% of each signed ranking direction; it is not permutation-based GSEA.</p>
+<h2>Candidate validation priorities</h2><p>Priorities combine strict statistical evidence, effect size, observed values, within-group consistency, leave-one-case-out direction stability, and complementary biological coverage. They are not proven drivers, biomarkers, or therapeutic targets.</p><table><tr><th>Priority</th><th>Gene</th><th>log2FC</th><th>Case/control ratio</th><th>BH FDR</th><th>Leave-one-case-out log2FC</th></tr>{''.join(english_candidate_rows) or "<tr><td colspan='6'>No automatic strict-tier candidates.</td></tr>"}</table><p>For tissue material, verify spatial localization with IHC/IF and confirm abundance by Western blot or targeted MS where appropriate. Standardize anatomical region, sampling depth, tumor/stromal content, necrosis, and blood contamination; bulk proteomics does not estimate cell fractions.</p>
+<h2>Figures and how to read them</h2><p>QC figures show quantified proteins, missingness, abundance distributions, coefficient of variation, sample correlation, PCA, and clustering. Differential figures show the volcano plot, MA plot, count summary, and top-50 heatmap. In heatmaps, colors are row-wise Z scores and cannot compare absolute abundance between proteins. Enrichment plots display at most 15 terms per direction for individual databases and 10 per direction in combined views; the full tables are retained in CSV.</p>{english_figure_html}
+<h2>Limitations</h2><div class='warn'>This analysis supports associations between protein abundance and group membership. It does not establish causality, clinical utility, therapeutic efficacy, cell-type composition, or PTM-site regulation. The model does not adjust for pairing, batch, covariates, or repeated measures. Independent biological validation is required.</div>"""
     (output / "report.html").write_text(report, encoding="utf-8")
     print(f"Done: {output}", flush=True)
 

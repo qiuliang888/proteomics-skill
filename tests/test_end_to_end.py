@@ -23,10 +23,12 @@ class EndToEndWorkflowTest(unittest.TestCase):
                 "--case-label", "Treatment", "--control-label", "Control",
                 "--out", str(output), "--organism", "hsapiens",
                 "--scientific-question", "Synthetic workflow test",
+                "--report-language", "en",
                 "--skip-enrichment",
             ]
             subprocess.run(command, check=True, cwd=ROOT)
             self.assertTrue((output / "report.html").exists())
+            self.assertIn("Quantitative Proteomics Report", (output / "report.html").read_text(encoding="utf-8"))
             self.assertTrue((output / "tables" / "all_tested_proteins.csv").exists())
             self.assertTrue((output / "figures" / "09_volcano_strict.png").exists())
 

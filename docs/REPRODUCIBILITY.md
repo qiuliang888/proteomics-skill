@@ -1,17 +1,9 @@
-# 可复现性说明
+# Reproducibility
 
-## 固定内容
+Archive the input matrix, sample metadata, requirements, exact command line, and full result directory for every analysis.
 
-分析输出保留输入哈希、分组与阈值；所有蛋白层统计表、排除原因、图件和报告均写入同一结果目录。运行后请归档输入矩阵、样本元数据、`requirements.txt`、命令行参数和结果目录。
+Online ORA calls the g:Profiler API. `tables/enrichment_cache.json` records input/parameter fingerprints, g:Profiler and Ensembl release metadata, GO/KEGG/Reactome versions, and the analysis date. `--reuse-enrichment` works only when those fingerprints match exactly. Because annotation databases change, retain the result CSV files and cache metadata for every study.
 
-## 在线富集
+The core model is an independent-samples Welch t test. It does not adjust for batches, pairing, age, sex, covariates, site, or repeated measures. Use a design-matrix model before the interpretation layer for those studies.
 
-ORA 调用 g:Profiler API。`tables/enrichment_cache.json` 会记录输入和参数指纹、g:Profiler/Ensembl 版本及 GO/KEGG/Reactome 的公开版本信息，并且 `--reuse-enrichment` 仅在指纹完全一致时生效。它不是跨版本数据库可比性的保证：数据库内容会随时间更新，因此正式研究应同时归档 API 返回的 CSV 表、版本元数据和运行日期。
-
-## 统计适用边界
-
-核心差异模型为独立样本 Welch t 检验。它不调整批次、患者配对、年龄、性别、中心或重复测量。若存在这些结构，应使用设计矩阵模型后再将结果导入解释与报告模块，或扩展本项目的统计层。
-
-## 数据与隐私
-
-不要将可识别受试者信息写入样本名或报告。使用在线富集前，请确认基因符号外发符合项目伦理、机构要求和数据使用协议。
+Do not put identifiable participant information in sample names or reports. Confirm that sending gene symbols to public enrichment services complies with ethics approvals and data-use agreements.
