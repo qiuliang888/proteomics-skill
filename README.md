@@ -1,12 +1,20 @@
 # Proteomics Analysis Skill
 
-A Codex skill for quantitative proteomics. It turns a protein-level abundance matrix into quality-control figures, two-group differential-abundance results, GO/KEGG/Reactome interpretation, candidate-validation priorities, and a self-contained HTML report.
+A Codex skill for quantitative proteomics. It turns a protein-level abundance matrix into quality-control figures, two-group differential-abundance results, GO/KEGG/Reactome interpretation, candidate-validation priorities, and an HTML report with linked assets.
 
 Public documentation and code are in English. The default HTML report is Chinese; use `--report-language en` for an English report.
 
 ## Scope
 
-Supported inputs include CSV, TSV, XLSX, common Proteome Discoverer exports, and MaxQuant `proteinGroups.txt` tables. The core model is for one independent two-group contrast with at least three biological samples per group. It is not a replacement for a design-matrix model when there is pairing, batch structure, covariates, repeated measurements, or a multi-group main effect.
+The workflow accepts CSV, TSV, XLSX, Proteome Discoverer and MaxQuant tables. Each run selects one contrast with at least three biological units per arm. The CLI defaults to Welch for compatibility. For limma, complete pairs, additive covariates, sensitivity tests, evidence grades and local GSEA see [v0.3.0 usage](proteomics/references/advanced-model.md).
+
+## Discovery and validation
+
+See [v0.5.0 instructions](proteomics/references/discovery.md) for independent cohort comparison, signed WGCNA, expanded human PubMed searches, weighted evidence profiles and automated audits.
+
+## Interactive evidence report
+
+See [v0.4.0 research workflow](proteomics/references/research.md) for STRING associations, PubMed records, reviewed research gaps and a local interactive report. This step can reuse completed v0.3.0 limma results.
 
 ## Installation
 

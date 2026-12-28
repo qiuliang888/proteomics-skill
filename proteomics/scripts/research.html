@@ -1,0 +1,58 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>蛋白组学 · 研究证据</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6f6;color:#142d38;font:15px/1.7 system-ui,sans-serif}header{background:#102f39;color:white;padding:32px 0}main,.wrap{width:min(1200px,94%);margin:auto}small,label,.muted{color:#536b72;font-size:13px}header small,header a{color:#93dbcb}h1,h2,h3,p{margin:6px 0 12px}h1{font-size:clamp(24px,4vw,36px)}h2{font-size:20px}a{color:#076c68}button,input,select{font:inherit;color:inherit;background:white;border:1px solid #c4d4d5;border-radius:8px;padding:6px 12px;max-width:100%}button{cursor:pointer}button:hover,button.on{background:#12685f;color:white}section,.card,aside{background:white;border:1px solid #dce7e6;border-radius:14px;padding:20px;margin:16px 0}.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.card{margin-bottom:0}.card b{display:block;font-size:30px;font-variant-numeric:tabular-nums}nav,.bar{display:flex;align-items:center;flex-wrap:wrap;gap:10px}nav{margin-top:15px}.grid{display:grid;grid-template-columns:minmax(0,3fr) minmax(240px,1fr);gap:16px}aside{background:#f6faf9;max-height:530px;overflow:auto}svg{width:100%;align-self:center}circle{cursor:pointer;stroke:white;stroke-width:1}circle:hover{stroke:#111;stroke-width:3}text{font:bold 13px system-ui;paint-order:stroke;stroke:white;stroke-width:3;pointer-events:none}.scroll{overflow:auto;max-height:560px}table{width:100%;border-collapse:collapse;text-align:left;font-size:14px}td,th{padding:11px;border-bottom:1px solid #e2ebea}th{position:sticky;top:0;background:#eaf1f0;white-space:nowrap}article{border-top:1px solid #dce7e6;padding:14px 0}article a{font-weight:600}code{overflow-wrap:anywhere}aside button{margin:3px;padding:3px 7px;font-size:13px}details{margin:12px 0}summary{cursor:pointer}footer{margin:24px 0 50px} @media(max-width:760px){.grid{grid-template-columns:1fr}.cards{grid-template-columns:1fr 1fr}.card,section,aside{padding:12px}aside{max-height:260px}header{padding:20px 0}}
+</style>
+<header><div class="wrap"><small id="label"></small><h1>差异蛋白与研究证据</h1><div id="contrast"></div><a href="report.html">查看完整统计报告 ↗</a></div></header>
+<main><div class="cards" id="cards"></div>
+<section><h2>01　STRING 蛋白关联网络</h2>
+<div class="bar"><input id="query" placeholder="搜索符号，如 COL6A3" aria-label="搜索蛋白"><label>最低分 <input type="range" min=".4" max=".99" step=".01" value=".7" id="cut"></label><b id="score"></b>
+<select id="tier" aria-label="蛋白等级"><option value="">全部等级</option><option>A</option><option>B</option></select><label><input type="checkbox" id="exp">仅保留含实验信号的边</label><button id="reset">重置</button></div>
+<p class="muted" id="count"></p><div class="grid"><svg viewBox="0 0 900 550" id="map" aria-label="STRING 网络"></svg><aside id="panel"></aside></div>
+<p><b style="color:#bd4b33">● 实验组升高</b>　<b style="color:#20659e">● 实验组降低</b>　节点大小表示筛选后的连接数。点击节点查看关联伙伴，搜索会定位蛋白并突出邻居。</p>
+<small>STRING 功能关联可能来自共表达、数据库或文本挖掘。含实验信号指实验通道分数大于零。不能据此确认样本内直接结合。未连线也可能源于符号未映射。</small>
+<details><summary>查看和筛选严格差异蛋白</summary><div class="scroll" id="proteins"></div></details></section>
+<section><h2>02　候选蛋白的研究空白</h2><p id="terms"></p><div class="scroll" id="novel"></div>
+<p class="muted">疾病与专题列是 PubMed 原始命中数。专题是疾病检索的子集。复核按蛋白与 PMID 去重，每个检索式最多取相关性前 5 篇。点击符号查看文献。</p>
+<details><summary>如何判断创新性与证据边界</summary><p>先检查检索是否完整，再区分专题研究、相关研究与误命中。仅有相关研究且全部已复核时，优先复核 A 级候选的专题空白。已有专题研究时需进一步核对物种、组织、组学层次与比较方向。零命中或全部排除时先扩展别名。检索不含自动同义词扩展，不能证明首次发现。网络连接数不参与创新性判定。</p><div id="queries"></div></details></section>
+<section id="papers"><h2>03　PubMed 文献复核</h2><div class="bar"><select id="gene" aria-label="文献蛋白"></select><select id="scope" aria-label="文献范围"><option value="">全部范围</option><option value="focus">专题研究</option><option value="related">相关研究</option><option value="exclude">误命中</option><option value="pending">待复核</option></select><input id="find" placeholder="标题、PMID 或期刊" aria-label="检索文献"></div><div id="refs"></div></section>
+<footer><nav><a href="tables/ppi_edges.csv">关联边</a><a href="tables/ppi_nodes.csv">节点</a><a href="tables/pubmed.csv">文献表</a><a href="tables/novelty.csv">研究空白表</a><a href="research.json">查询记录</a></nav><p id="stamp" class="muted"></p></footer></main>
+<script>
+const D=__DATA__, $=id=>document.getElementById(id), esc=x=>String(x??'异常').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;'), nodes=new Map(D.nodes.map(n=>[n.gene,n])), scopeLabels={pending:'待复核',exclude:'误命中',related:'相关研究',focus:'专题研究'};
+const btn=g=>'<button data-g="'+esc(g)+'">'+esc(g)+'</button>', table=(head,rows)=>'<table><thead><tr>'+head.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
+$('label').textContent=D.meta.label+'   /   PROTEOMICS   ·   '+D.meta.version;
+$('contrast').textContent=D.params.case_label+'  vs  '+D.params.control_label;
+$('cards').innerHTML=[['严格差异记录',D.meta.strict_rows],['高置信关联 ≥ 0.70',D.edges.filter(e=>e.score>=.7).length],['文献筛查候选',D.ev.length],['唯一 PMID',new Set(D.refs.map(r=>r.pmid)).size]].map(([k,v])=>'<div class="card"><small>'+k+'</small><b>'+v+'</b></div>').join('');
+$('stamp').textContent='STRING · PubMed  /  UTC '+(D.meta.sources[0]?.utc.slice(0,10)||'—')+'  /  仅纳入严格差异集内符号匹配的边。';
+$('terms').textContent=D.meta.disease+'  ×  '+D.meta.focus;
+$('novel').innerHTML=table(['候选','等级','疾病','专题','复核专题','相关','排除','度 ≥0.70','建议'],D.ev.map(r=>[btn(r.gene),esc(r.grade),esc(r.broad),esc(r.specific),r.focus,r.related,r.exclude,r.degree_700,esc(r.priority)]));
+$('queries').innerHTML=D.ev.map(r=>'<p><code>'+esc(r.specific_query)+'</code></p>').join('');
+$('gene').add(new Option('全部候选',''));D.ev.forEach(r=>$('gene').add(new Option(r.gene,r.gene)));
+function refs(){
+const list=D.refs.filter(r=>(!$('gene').value||r.gene===$('gene').value)&&(!$('scope').value||r.scope===$('scope').value)&&[r.title,r.pmid,r.journal].join(' ').toLowerCase().includes($('find').value.toLowerCase()));
+$('refs').innerHTML='<p class="muted">'+list.length+' 条记录 · 文献题录仅作检索线索，复核理由见各条。</p>'+list.map(r=>'<article><small>'+esc(r.gene)+' · '+scopeLabels[r.scope]+' · '+esc(r.year)+' · '+esc(r.journal)+'</small><br><a target="_blank" rel="noopener" href="https://pubmed.ncbi.nlm.nih.gov/'+encodeURIComponent(r.pmid)+'/">'+esc(r.title)+'</a><br>PMID '+esc(r.pmid)+'　'+esc(r.reason)+'</article>').join('')}
+function draw(){
+let q=$('query').value.trim().toUpperCase(), s=+$('cut').value;
+$('score').textContent=s.toFixed(2);
+let ns=D.nodes.filter(n=>!$('tier').value||n.grade===$('tier').value), adj=new Map(ns.map(n=>[n.gene,[]])), matches=ns.filter(n=>n.gene.includes(q));
+let pick=matches.find(n=>n.gene===q)||(q&&matches.length===1?matches[0]:null);
+let edges=D.edges.filter(e=>e.score>=s&&(!$('exp').checked||e.experimental>0)&&adj.has(e.a)&&adj.has(e.b));
+edges.forEach(e=>{adj.get(e.a).push([e.b,e.score]);adj.get(e.b).push([e.a,e.score])});
+let rank=ns.sort((a,b)=>adj.get(b.gene).length-adj.get(a.gene).length),hot=new Set((pick?[pick]:matches).map(n=>n.gene)),lit=new Set(hot);
+hot.forEach(g=>adj.get(g).forEach(([h])=>lit.add(h)));
+$('count').textContent=ns.length+' 个符号 · '+edges.length+' 条边 · '+ns.filter(n=>adj.get(n.gene).length).length+' 个有连接节点 · 匹配 '+matches.length;
+let labels=[];
+for(let n of rank){
+ if(q?!hot.has(n.gene)||hot.size>=10:!adj.get(n.gene).length)continue;
+ if(labels.every(m=>Math.abs(n.x-m.x)>95||Math.abs(n.y-m.y)>35))labels.push(n);
+ if(labels.length>=6)break
+}
+$('map').innerHTML=edges.map(e=>{let a=nodes.get(e.a),b=nodes.get(e.b),hit=hot.has(e.a)||hot.has(e.b);return '<line x1="'+a.x+'" y1="'+a.y+'" x2="'+b.x+'" y2="'+b.y+'" stroke="'+(hit&&q?'#107966':'#a3b7bf')+'" opacity="'+(hit?.68:.1)+'"/>'}).join('')+rank.map((n,i)=>'<circle data-g="'+n.gene+'" cx="'+n.x+'" cy="'+n.y+'" r="'+Math.min(11,4+Math.sqrt(adj.get(n.gene).length)*1.4)+'" fill="'+(n.fc>0?'#bd4b33':'#20659e')+'" opacity="'+(lit.has(n.gene)?1:.16)+'"><title>'+n.gene+' · '+n.fc.toFixed(2)+'</title></circle>').join('')+labels.map(n=>'<text x="'+n.x+'" y="'+(n.y-12)+'" text-anchor="middle">'+n.gene+'</text>').join('');
+$('panel').innerHTML=pick?'<h3>'+pick.gene+' · '+esc(pick.grade)+'</h3>log₂FC '+pick.fc.toFixed(2)+'<br>BH FDR '+pick.q.toExponential(2)+'<p>关联伙伴 · '+adj.get(pick.gene).length+'</p>'+adj.get(pick.gene).map(([g,w])=>btn(g)+' '+w.toFixed(3)+'<br>').join(''):'<h3>'+(q?'搜索结果':'连接数靠前的蛋白')+'</h3>'+rank.filter(n=>hot.has(n.gene)).slice(0,14).map(n=>btn(n.gene)+' '+adj.get(n.gene).length+'<br>').join('');
+$('proteins').innerHTML=table(['蛋白','等级','log₂FC','FDR','连接数'],matches.map(n=>[btn(n.gene),esc(n.grade),n.fc.toFixed(3),n.q.toExponential(2),adj.get(n.gene).length]))}
+document.addEventListener('click',e=>{let g=e.target.dataset.g;if(!g)return;if(e.target.closest('#novel')){$('gene').value=g;$('scope').value=$('find').value='';refs();$('papers').scrollIntoView()}else{$('query').value=g;draw()}});
+for(let id of ['query','cut','tier','exp'])$(id).oninput=draw;
+for(let id of ['gene','scope','find'])$(id).oninput=refs;
+$('reset').onclick=()=>{$('tier').value=$('query').value='';$('cut').value=.7;$('exp').checked=false;draw()};
+draw();refs();
+</script></html>

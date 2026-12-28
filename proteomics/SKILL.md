@@ -1,6 +1,6 @@
 ---
 name: proteomics
-description: Analyze quantitative proteomics matrices and generate a complete Chinese report with data audit, QC, differential-protein tiers, GO/KEGG/Reactome enrichment, ranked pathway analysis, figures, and CSV tables. Use for two-group or multi-group global proteomics, tissue or biofluid proteomics, secretome, ECM-enriched proteomics, and protein-level PTM-enrichment projects when a protein abundance matrix and sample metadata are available. Select disease- or biology-specific modules only from the verified study context; never force a scar, ECM, tumor, immune, metabolic, or other topic module onto an unrelated project.
+description: Analyze quantitative proteomics matrices and generate a complete Chinese report with data audit, QC, limma, paired analysis, missingness sensitivity, candidate evidence grades, local preranked GSEA, WGCNA, independent cohort validation, evidence scoring, audit, STRING PPI, PubMed evidence, research gap review, interactive HTML, differential-protein tiers, GO/KEGG/Reactome enrichment, ranked pathway analysis, figures, and CSV tables. Use for two-group or multi-group global proteomics, tissue or biofluid proteomics, secretome, ECM-enriched proteomics, and protein-level PTM-enrichment projects when a protein abundance matrix and sample metadata are available. Select disease- or biology-specific modules only from the verified study context; never force a scar, ECM, tumor, immune, metabolic, or other topic module onto an unrelated project.
 ---
 
 # 通用蛋白组学分析
@@ -32,16 +32,21 @@ Require a protein-level quantitative matrix and sample metadata containing `samp
 - Resolve sample IDs exactly and report unmatched records. Never silently drop samples.
 - If only `.raw`, `.mzML`, `.mzXML`, `.mgf`, `.wiff`, or `.d` acquisition files are supplied, stop before differential analysis and run [scripts/plan_raw_reprocessing.py](scripts/plan_raw_reprocessing.py) to create a raw-file inventory, sample-sheet template, reviewed DDA/DIA parameter handoff, manifest, and downstream matrix-analysis command. Do not execute a search or infer DDA/DIA, instrument tolerances, FASTA release, enzyme specificity, modifications, spectral-library choice, or match-between-runs policy without verified study metadata and user approval.
 - Treat technical fractions and enrichment layers separately. Never pool incompatible abundance scales.
-- The bundled script runs one unpaired two-group contrast at a time. For multi-group studies, define and run prespecified pairwise contrasts separately; use a design-aware model instead when batches, pairing, covariates, or repeated measures must be adjusted.
+- For a full v0.5.0 run with metadata use `--model limma` and [advanced design instructions](references/advanced-model.md). Select one prespecified contrast at a time. Pass verified factors and continuous covariates explicitly. Require `--paired` for matched pairs. The CLI retains Welch for legacy independent contrasts. Never silently fall back to Welch for a complex design.
+- Include 50/70/90% filter sensitivity, low-tail substitution stress, leave-one-unit-out direction and A–D internal evidence grades. Show the reason for grade B before dropping an interesting candidate. Keep the primary analysis separate.
 - Use paired models only when pairing is proven by `patient_id`; otherwise use an unpaired model and state the limitation.
 - Stop a contrast when there are fewer than three biological samples per group, group and batch are perfectly confounded, or all retained proteins are missing in a group.
+
+## 研究发现与交叉验证
+
+For full v0.5.0, external replication, WGCNA, expanded literature, scoring or report auditing, follow [discovery workflow](references/discovery.md). Use [cohort search](scripts/cohort_search.py), [expanded PubMed](scripts/deep_literature.py) and [final integration](scripts/discovery.py) after the base limma analysis. Finish any optional STRING step first. Deliver linked discovery and statistics pages. Report sample-size skips, incomplete searches, contradictory evidence, coverage and audit failures. Do not score unmatched cohorts as independent replication. Keep the original outputs intact.
 
 ## 通用核心分析
 
 1. Preserve the source file and audit identifiers, duplicate rows, numeric columns, zeros, negative values, missingness, and abundance scale.
 2. Record every protein-exclusion reason. Collapse duplicate identifiers only with a declared rule; prefer the row with the highest median abundance when no better protein-inference rule is available.
-3. Log2-transform positive intensity values only when needed. Never transform data already on a log scale.
-4. Default to at least 70% observed samples in each group for the tested contrast unless study-specific missingness requires a justified alternative.
+3. Pass the verified scale explicitly. Use `--input-scale linear` for positive intensities with zeros as missing, or `--input-scale log2` for log2 abundances with real zeros and negative values. If zero encodes missingness on a log scale, first recode those placeholders as missing in a working copy. Never infer the scale solely from the range.
+4. Default to at least 70% observed samples in each group for the tested contrast unless study-specific missingness requires a justified alternative. Round up separately per group. Document any fixed-count override via `--min-observed N`. Both groups with zero within-group variance exclude that protein from Welch testing.
 5. Report sample QC: quantified-protein counts, missingness, abundance boxplots and densities, sample CV, correlation heatmap, PCA, and hierarchical clustering. Flag possible outliers but never delete them automatically.
 6. Fit a model appropriate to the verified design. Report effect size, P value, BH FDR, observed sample counts, and standard error or confidence interval when available.
 7. Use three reporting tiers:
@@ -58,7 +63,8 @@ Use all tested proteins with valid identifiers as the enrichment universe.
 - Repeat over-representation analysis for the FDR-only higher and lower tiers as an explicitly labeled exploratory sensitivity layer. Never merge or describe these results as strict-tier evidence.
 - Produce separate higher and lower enrichment plots, three database-specific bidirectional plots for GO, KEGG, and Reactome, and one combined bidirectional plot. Build every bidirectional plot from the two separate analyses; never merge higher and lower proteins into one directionless query. Encode direction by left/right position. In the combined plot, encode database by color, prefix every label with its source, and include a database legend.
 - Perform ranked pathway analysis on the complete signed statistic when identifiers and ranking quality support it. The bundled script uses predeclared 10%, 20%, and 30% prefixes at both ranking directions and retains the best result per term. Label this as ranked-prefix enrichment, not classical GSEA. Use a true permutation-based GSEA engine only when its gene sets and permutation method are available and documented.
-- When the user authorizes sending gene/protein symbols to public databases, add permutation-based preranked GSEA using documented GO-BP, KEGG, and Reactome gene sets. Report ES, NES, nominal P value, multiple-testing FDR, leading-edge proteins, the permutation count and method. With small sample groups, use gene-set permutations for preranked GSEA and state that it is not phenotype-label permutation GSEA.
+- Prefer an organism-matched local GMT with `--gmt` for fgseaMultilevel. Use `--skip-ora` to prevent external queries. Identify databases actually analyzed. Report ES, NES, nominal P value, multiple-testing FDR, leading-edge proteins, the permutation count and method. With small sample groups, use gene-set permutations for preranked GSEA and state that it is not phenotype-label permutation GSEA.
+- For PPI, literature, novelty or the interactive research report follow [research evidence](references/research.md) after limma. Run [research.py](scripts/research.py) on the completed directory. Review abstracts per gene and PMID, record exclusions and rerender offline. Link research.html from the integrated report. Never treat missing searches as evidence of novelty.
 - When the user authorizes STRING lookup, construct PPI from strict differential proteins. Save all returned edges; display a readable high-confidence subnetwork and clearly state that STRING associations do not demonstrate direct interaction in the current samples.
 - Add a key pathway–protein map from GSEA leading-edge proteins. This map connects enriched pathways to measured proteins but does not establish causality.
 - Save complete enrichment tables, empty-result tables, identifier mapping rates, database source, analysis date, and background definition.
@@ -116,7 +122,7 @@ Core figures:
 16. ranked pathway summary when available;
 17. FDR-only exploratory higher, lower, and bidirectional enrichment figures;
 18. topic-module figures only when selected.
-19. permutation-based preranked GSEA curves when externally authorized and gene sets are available;
+19. permutation-based preranked GSEA curves when matching gene sets are available;
 20. STRING PPI high-confidence network when externally authorized and interactions are returned;
 21. biological-process evidence summary for default, selected, or custom categories;
 22. candidate-protein group comparison display, preserving individual-sample values whenever the input matrix is retained;

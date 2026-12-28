@@ -2,6 +2,7 @@
 """Two-group quantitative proteomics analysis with QC, enrichment, and topic routing."""
 
 import argparse
+import advanced
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import ast
 import hashlib
@@ -25,7 +26,7 @@ from statsmodels.stats.multitest import multipletests
 
 
 SOURCES = ["GO:BP", "GO:MF", "GO:CC", "KEGG", "REAC"]
-SCRIPT_VERSION = "0.1.0"
+SCRIPT_VERSION = "0.5.0"
 SOURCE_FILES = {"GO:BP": "go_bp", "GO:MF": "go_mf", "GO:CC": "go_cc", "KEGG": "kegg", "REAC": "reactome"}
 TOPIC_PATTERNS = {
     "ecm": r"extracellular matrix|collagen|matrisome|fibrosis|proteoglycan|focal adhesion|wound",
@@ -293,7 +294,7 @@ def main():
     parser.add_argument("--control-pattern", help="Text in control columns when metadata is not supplied")
     parser.add_argument("--case-label", required=True); parser.add_argument("--control-label", required=True)
     parser.add_argument("--out", required=True); parser.add_argument("--fdr", type=float, default=.05)
-    parser.add_argument("--log2fc", type=float, default=1.0); parser.add_argument("--min-observed", type=int, default=3)
+    parser.add_argument("--log2fc", type=float, default=1.0); parser.add_argument("--min-observed", type=int, help="Override 70% per group with a fixed count")
     parser.add_argument("--organism", default="hsapiens")
     parser.add_argument("--scientific-question", help="User-declared biological question; shown first in the integrated report")
     parser.add_argument("--report-language", choices=["zh", "en"], default="zh",
@@ -310,12 +311,50 @@ def main():
                                 help="Do not query or reuse any enrichment results.")
     enrichment_mode.add_argument("--reuse-enrichment", action="store_true",
                                 help="Reuse an enrichment cache only when its input hash and parameters match.")
+    parser.add_argument("--input-scale", choices=["linear", "log2"], default="linear",
+                        help="Linear intensities treat zero as missing. Log2 values preserve zeros and negatives.")
+    parser.add_argument("--missing-token", action="append", default=[], help="Verified missing placeholder in abundance columns")
+    parser.add_argument("--model", choices=["welch","limma"], default="welch")
+    parser.add_argument("--paired", action="store_true", help="Complete patient_id pairs, limma only")
+    parser.add_argument("--factor", action="append", default=[], help="Categorical adjustment column")
+    parser.add_argument("--numeric", action="append", default=[], help="Continuous adjustment column")
+    parser.add_argument("--skip-ora", action="store_true", help="Skip remote ORA and prefix queries")
+    parser.add_argument("--gmt", help="Local, species-matched gene-symbol GMT for fgsea")
     args = parser.parse_args()
+    use_limma = args.model == "limma"
+    if use_limma and not args.metadata:
+        parser.error("limma requires --metadata")
+    if (args.paired or args.factor or args.numeric or args.gmt) and not use_limma:
+        parser.error("Advanced options require --model limma")
+    if args.paired and (args.factor or args.numeric):
+        parser.error("Paired differences cannot include additional covariates")
+    if args.gmt and args.skip_enrichment:
+        parser.error("Use --skip-ora with --gmt for local-only GSEA")
+    model_name = "Welch" if not use_limma else ("limma (paired differences)" if args.paired else "limma (independent)")
+    if args.factor or args.numeric:
+        model_name += " + " + html.escape(", ".join(args.factor + args.numeric))
 
+    if args.case_label == args.control_label:
+        parser.error("Case and control labels must differ")
+    if not 0 < args.fdr <= 1 or not np.isfinite(args.log2fc) or args.log2fc < 0:
+        parser.error("Require 0 < FDR <= 1 and a finite nonnegative log2FC threshold")
+
+    def to_log(values):
+        return np.log2(values) if args.input_scale == "linear" else values
+
+    def linear_cv(frame):
+        if args.input_scale == "log2":
+            frame = np.exp2(frame.sub(frame.max(axis=1), axis=0))
+        return frame.std(axis=1) / frame.mean(axis=1)
+
+
+    if args.skip_ora and args.reuse_enrichment:
+        parser.error("--skip-ora conflicts with --reuse-enrichment")
+    args.skip_enrichment = args.skip_enrichment or args.skip_ora
     output = Path(args.out); figures = output / "figures"; tables = output / "tables"
     figures.mkdir(parents=True, exist_ok=True); tables.mkdir(parents=True, exist_ok=True)
     cache_parameters = {
-        "script_version": SCRIPT_VERSION,
+        "script_version": SCRIPT_VERSION, "input_scale": args.input_scale,
         "input_sha256": sha256_file(args.input),
         "metadata_sha256": sha256_file(args.metadata) if args.metadata else None,
         "case_label": args.case_label,
@@ -323,6 +362,8 @@ def main():
         "fdr": args.fdr,
         "log2fc": args.log2fc,
         "min_observed": args.min_observed,
+        "model": args.model, "paired": args.paired, "factor": args.factor, "numeric": args.numeric,
+        "missing_tokens": args.missing_token, "gmt_sha256": sha256_file(args.gmt) if args.gmt else None,
         "organism": args.organism,
     }
     cache_path = tables / "enrichment_cache.json"
@@ -339,24 +380,65 @@ def main():
         required = {"sample_id", "group"}
         if not required.issubset(metadata.columns):
             raise ValueError("Metadata must contain sample_id and group columns")
+        for key in required:
+            if metadata[key].fillna("").str.strip().eq("").any():
+                raise ValueError(f"Missing {key} in metadata")
+        if metadata.sample_id.duplicated().any():
+            raise ValueError("Duplicate sample_id in metadata")
         metadata = metadata[metadata.group.isin([args.case_label, args.control_label])].copy()
         if metadata.empty:
             raise ValueError("No metadata rows match --case-label or --control-label")
+        for key in ("patient_id", "batch"):
+            if key not in metadata:
+                continue
+            values = metadata[key].fillna("").str.strip()
+            if values.eq("").all():
+                continue
+            if values.eq("").any():
+                raise ValueError(f"Incomplete {key} in selected groups")
+            if key == "patient_id" and values.duplicated().any() and not args.paired:
+                raise ValueError("Repeated patient_id requires a paired or repeated-measures model")
+            if key == "batch" and pd.crosstab(values, metadata.group).gt(0).sum(axis=1).max() == 1:
+                raise ValueError("Group perfectly confounded with batch")
         unmatched = sorted(set(metadata.sample_id) - set(raw.columns))
         if unmatched:
             raise ValueError(f"Metadata sample IDs absent from matrix: {unmatched}")
         abundance = metadata.sample_id.tolist()
         case = metadata.loc[metadata.group.eq(args.case_label), "sample_id"].tolist()
         control = metadata.loc[metadata.group.eq(args.control_label), "sample_id"].tolist()
+        if args.paired:
+            if "patient_id" not in metadata or metadata.patient_id.fillna("").str.strip().eq("").any():
+                parser.error("Complete patient_id required")
+            metadata["patient_id"] = metadata.patient_id.str.strip()
+            pairs = metadata.pivot(index="patient_id", columns="group", values="sample_id")
+            if pairs.isna().any().any():
+                parser.error("Incomplete patient pairs")
+            case, control = pairs[args.case_label].tolist(), pairs[args.control_label].tolist()
+            abundance = case + control
+            pairs.to_csv(tables / "pair_order.csv")
     else:
         if not args.case_pattern or not args.control_pattern:
             raise ValueError("Provide --metadata or both --case-pattern and --control-pattern")
         abundance = [c for c in raw if c.startswith("Abundances (Normalized):")]
         case = [c for c in abundance if args.case_pattern in c]; control = [c for c in abundance if args.control_pattern in c]
+        if set(case) & set(control):
+            raise ValueError("Case and control patterns overlap")
+        abundance = case + control
     if len(case) < 3 or len(control) < 3:
         raise ValueError("Could not identify at least three case and three control biological samples")
+    if args.min_observed is not None and not 2 <= args.min_observed <= min(len(case), len(control)):
+        parser.error("--min-observed must be between 2 and the smaller group size")
+    min_case, min_control = [args.min_observed or (7 * len(group) + 9) // 10 for group in (case, control)]
+    cache_parameters.update(min_case=min_case, min_control=min_control)
     for column in abundance:
-        raw[column] = pd.to_numeric(raw[column], errors="coerce").replace(0, np.nan)
+        values = pd.to_numeric(raw[column].mask(raw[column].isin(args.missing_token)), errors="raise")
+        if np.isinf(values).any():
+            raise ValueError(f"Infinite abundance in {column}")
+        if args.input_scale == "linear":
+            if values.lt(0).any():
+                raise ValueError(f"Negative linear intensity in {column}. Verify --input-scale")
+            values = values.replace(0, np.nan)
+        raw[column] = values
 
     audit = raw.copy(); audit["exclusion_reason"] = ""
     if "Protein FDR Confidence: Combined" in audit:
@@ -372,19 +454,34 @@ def main():
         if column in audit:
             audit.loc[audit[column].fillna("").astype(str).eq("+"), "exclusion_reason"] += reason
     pass_identification = audit["exclusion_reason"].eq("")
-    observed = (audit[case].notna().sum(axis=1) >= args.min_observed) & (audit[control].notna().sum(axis=1) >= args.min_observed)
+    observed = (audit[case].notna().sum(axis=1) >= min_case) & (audit[control].notna().sum(axis=1) >= min_control)
     audit.loc[pass_identification & ~observed, "exclusion_reason"] += "insufficient_group_observations;"
+    constant = audit[case].nunique(axis=1).eq(1) & audit[control].nunique(axis=1).eq(1)
+    audit.loc[pass_identification & observed & constant, "exclusion_reason"] += "zero_variance_both_groups;"
+    (output / "analysis_parameters.json").write_text(json.dumps(cache_parameters, indent=2))
+    if use_limma:
+        eligible = pass_identification & ~constant
+        matrix = to_log(audit.loc[eligible, abundance])
+        audit.loc[eligible].to_csv(tables / "protein_index.csv", columns=[c for c in audit if c not in abundance and c != "exclusion_reason"], index_label="id")
+        fit = advanced.fit_model(args, tables, metadata, matrix, case, control, (min_case,min_control))
+        audit.loc[eligible & observed & ~audit.index.isin(fit.index), "exclusion_reason"] += "insufficient_pairs_or_nonestimable;"
     excluded = audit[~audit["exclusion_reason"].eq("")].copy()
     save_csv(excluded, tables / "excluded_proteins_and_reasons.csv")
     data = audit[audit["exclusion_reason"].eq("")].drop(columns="exclusion_reason").copy()
 
     print("[2/7] Differential abundance", flush=True)
-    log_case, log_control = np.log2(data[case]), np.log2(data[control])
+    log_case, log_control = to_log(data[case]), to_log(data[control])
+    if len(data) < 2:
+        raise ValueError("Fewer than two testable proteins for QC. See excluded_proteins_and_reasons.csv")
     pvalues, standard_errors = [], []
-    for _, row in data.iterrows():
-        x, y = np.log2(row[case].dropna().astype(float)), np.log2(row[control].dropna().astype(float))
-        pvalues.append(ttest_ind(x, y, equal_var=False).pvalue)
-        standard_errors.append(np.sqrt(x.var(ddof=1) / len(x) + y.var(ddof=1) / len(y)))
+    if use_limma:
+        fit = fit.loc[data.index]
+        pvalues, standard_errors = fit.p.values, fit.se.values
+    else:
+        for _, row in data.iterrows():
+            x, y = to_log(row[case].dropna().astype(float)), to_log(row[control].dropna().astype(float))
+            pvalues.append(ttest_ind(x, y, equal_var=False).pvalue)
+            standard_errors.append(np.sqrt(x.var(ddof=1) / len(x) + y.var(ddof=1) / len(y)))
     descriptions = data.get("Description", data.get("Gene", pd.Series("", index=data.index))).fillna("").astype(str)
     accessions = data.get("Accession", data.get("Accession ID", data.get("Aaccesion ID", data.get(
         "Majority protein IDs", data.get("Protein IDs", pd.Series(data.index.astype(str), index=data.index)))))).astype(str)
@@ -398,12 +495,22 @@ def main():
         "standard_error": standard_errors, "p_value": pvalues,
         "case_observed": log_case.notna().sum(axis=1).values, "control_observed": log_control.notna().sum(axis=1).values,
     })
+    if use_limma:
+        result["id"] = data.index
+        result["log2FC_case_vs_control"] = fit.effect.values
+        result["statistic"] = fit.statistic.values
+        result["complete_units"] = fit.complete_units.values
+    if not np.isfinite(pvalues).all():
+        raise ValueError("Non-finite Welch p-value. Check input precision before BH correction")
     result["fdr_bh"] = multipletests(result["p_value"], method="fdr_bh")[1]
     result["fdr_significant"] = result["fdr_bh"] < args.fdr
     result["strict"] = result["fdr_significant"] & result["log2FC_case_vs_control"].abs().ge(args.log2fc)
     result["direction"] = np.where(result["log2FC_case_vs_control"] > 0, "higher_in_case", "lower_in_case")
     result["rank_score"] = np.sign(result["log2FC_case_vs_control"]) * -np.log10(result["p_value"].clip(lower=1e-300))
     result = result.sort_values(["fdr_bh", "p_value"]).reset_index(drop=True)
+    if use_limma:
+        result = advanced.grade_results(result, tables)
+    pathways = advanced.gsea(args, tables, result) if args.gmt else None
     fdr_table, strict = result[result["fdr_significant"]].copy(), result[result["strict"]].copy()
     higher, lower = strict[strict["log2FC_case_vs_control"] > 0].copy(), strict[strict["log2FC_case_vs_control"] < 0].copy()
     exploratory_higher = fdr_table[fdr_table["log2FC_case_vs_control"] > 0].copy()
@@ -417,7 +524,7 @@ def main():
     sample_qc = pd.DataFrame({"sample": sample_names, "group": groups,
                               "quantified_proteins": data[abundance].notna().sum().values,
                               "missing_percent": data[abundance].isna().mean().mul(100).values,
-                              "median_log2_abundance": np.log2(data[abundance]).median().values})
+                              "median_log2_abundance": to_log(data[abundance]).median().values})
     save_csv(sample_qc, tables / "sample_qc.csv")
     save_csv(pd.DataFrame([{"input_records": len(raw), "tested_proteins": len(result), "excluded_records": len(excluded),
                             "fdr_significant": len(fdr_table), "strict_total": len(strict), "strict_higher": len(higher),
@@ -430,15 +537,15 @@ def main():
     ax.set_ylabel("Quantified proteins"); ax.set_xlabel(""); plt.tight_layout(); plt.savefig(figures / "01_quantified_proteins.png", dpi=180); plt.close()
     ax = sample_qc.set_index("sample")["missing_percent"].plot.bar(figsize=(11, 6), color="#4472C4")
     ax.set_ylabel("Missing values (%)"); ax.set_xlabel(""); plt.tight_layout(); plt.savefig(figures / "02_missingness.png", dpi=180); plt.close()
-    long = np.log2(data[abundance]).rename(columns=dict(zip(abundance, sample_names))).melt(var_name="sample", value_name="log2_abundance")
+    long = to_log(data[abundance]).rename(columns=dict(zip(abundance, sample_names))).melt(var_name="sample", value_name="log2_abundance")
     plt.figure(figsize=(12, 6)); sns.boxplot(data=long, x="sample", y="log2_abundance", color="#9DC3E6"); plt.xticks(rotation=45, ha="right"); plt.tight_layout(); plt.savefig(figures / "03_abundance_boxplot.png", dpi=180); plt.close()
     plt.figure(figsize=(11, 7));
-    for column, name in zip(abundance, sample_names): sns.kdeplot(np.log2(data[column].dropna()), label=name, lw=1.5)
+    for column, name in zip(abundance, sample_names): sns.kdeplot(to_log(data[column].dropna()), label=name, lw=1.5)
     plt.xlabel("log2 normalized abundance"); plt.legend(ncol=2, fontsize=9); plt.tight_layout(); plt.savefig(figures / "04_abundance_density.png", dpi=180); plt.close()
-    cv_case = data[case].std(axis=1) / data[case].mean(axis=1); cv_control = data[control].std(axis=1) / data[control].mean(axis=1)
+    cv_case = linear_cv(data[case]); cv_control = linear_cv(data[control])
     cv = pd.DataFrame({args.case_label: cv_case.replace([np.inf, -np.inf], np.nan), args.control_label: cv_control.replace([np.inf, -np.inf], np.nan)})
     save_csv(cv, tables / "protein_cv_by_group.csv"); plt.figure(figsize=(8, 6)); sns.boxplot(data=cv, showfliers=False); plt.ylabel("Protein coefficient of variation"); plt.tight_layout(); plt.savefig(figures / "05_protein_cv.png", dpi=180); plt.close()
-    log_matrix = np.log2(data[abundance]); correlation = log_matrix.corr(); save_csv(correlation.reset_index(), tables / "sample_correlation.csv")
+    log_matrix = to_log(data[abundance]); correlation = log_matrix.corr(); save_csv(correlation.reset_index(), tables / "sample_correlation.csv")
     plt.figure(figsize=(9, 8)); sns.heatmap(correlation, vmin=0, vmax=1, cmap="vlag", square=True, xticklabels=sample_names, yticklabels=sample_names); plt.tight_layout(); plt.savefig(figures / "06_sample_correlation.png", dpi=180); plt.close()
     imputed = log_matrix.apply(lambda x: x.fillna(x.median()), axis=0).T; pca = PCA(n_components=2); coordinates = pca.fit_transform(imputed); variance = pca.explained_variance_ratio_ * 100
     pca_table = pd.DataFrame({"sample": sample_names, "group": groups, "PC1": coordinates[:, 0], "PC2": coordinates[:, 1]}); save_csv(pca_table, tables / "pca_coordinates.csv")
@@ -458,7 +565,7 @@ def main():
     plt.xlabel(f"log2FC ({args.case_label} / {args.control_label})"); plt.ylabel("-log10(BH FDR)"); plt.tight_layout(); plt.savefig(figures / "09_volcano_strict.png", dpi=180); plt.close()
     plt.figure(figsize=(10, 7)); plt.scatter(result.mean_log2_abundance, result.log2FC_case_vs_control, c=colors, s=15, alpha=.8, linewidths=0); plt.axhline(args.log2fc, ls="--", c="#666"); plt.axhline(-args.log2fc, ls="--", c="#666"); plt.xlabel("Mean log2 abundance"); plt.ylabel("log2FC"); plt.tight_layout(); plt.savefig(figures / "10_ma_plot.png", dpi=180); plt.close()
     counts = pd.Series({"Higher": len(higher), "Lower": len(lower)}); ax = counts.plot.bar(color=["#C00000", "#4472C4"], figsize=(7, 5)); ax.bar_label(ax.containers[0]); ax.set_ylabel("Strict differential proteins"); plt.xticks(rotation=0); plt.tight_layout(); plt.savefig(figures / "11_strict_counts.png", dpi=180); plt.close()
-    top50 = result.head(50); lookup = data.groupby(accessions, as_index=True)[abundance].first(); values = lookup.reindex(top50.accession).astype(float); log_values = np.log2(values).replace([np.inf, -np.inf], np.nan)
+    top50 = result.head(50); lookup = data.groupby(accessions, as_index=True)[abundance].first(); values = lookup.reindex(top50.accession).astype(float); log_values = to_log(values).replace([np.inf, -np.inf], np.nan)
     zscores = log_values.apply(lambda x: (x - x.mean()) / (x.std() if pd.notna(x.std()) and x.std() > 0 else 1), axis=1).fillna(0); zscores.index = [g or a for g, a in zip(top50.gene, top50.accession)]
     cluster = sns.clustermap(zscores, cmap="vlag", center=0, figsize=(11, 16), xticklabels=sample_names, yticklabels=True); cluster.fig.suptitle("Top 50 proteins ranked by BH FDR", y=1.01); cluster.savefig(figures / "12_top50_heatmap.png", dpi=180); plt.close(cluster.fig)
 
@@ -467,7 +574,7 @@ def main():
     statuses = []
     if args.skip_enrichment:
         enrichment = {name: pd.DataFrame() for name in ("higher", "lower", "exploratory_higher", "exploratory_lower", "ranked_higher", "ranked_lower")}
-        statuses.append({"analysis": "all", "status": "skipped_by_user"})
+        statuses.append({"analysis": "ORA_and_prefix", "status": "skipped_by_user"})
     elif args.reuse_enrichment:
         names = ("higher", "lower", "exploratory_higher", "exploratory_lower", "ranked_higher", "ranked_lower")
         if not cache_path.exists():
@@ -557,7 +664,7 @@ def main():
             empty_message(figures / "24_topic_protein_heatmap.png", f"No proteins matched selected modules: {topic_label}", figsize=(9, 6))
         else:
             topic_values = lookup.reindex(topic_top.accession).astype(float)
-            topic_log = np.log2(topic_values).replace([np.inf, -np.inf], np.nan)
+            topic_log = to_log(topic_values).replace([np.inf, -np.inf], np.nan)
             topic_z = topic_log.apply(lambda x: (x - x.mean()) / (x.std() if pd.notna(x.std()) and x.std() > 0 else 1), axis=1).fillna(0)
             topic_z.index = [g or a for g, a in zip(topic_top.gene, topic_top.accession)]
             # scipy linkage cannot be formed from a single matched topic protein.
@@ -593,14 +700,18 @@ def main():
     label_matches_scar = ("scar" in comparison_text or "瘢痕" in comparison_text) and ("skin" in comparison_text or "皮肤" in comparison_text)
     scar_context = args.validation_profile == "pxd046800-scar" or (args.validation_profile == "auto" and label_matches_scar)
     candidate_rows = []
+    if use_limma:
+        scar_context = False
+        higher = higher.sort_values(["grade", "fdr_bh"])
+        lower = lower.sort_values(["grade", "fdr_bh"])
     if scar_context:
         candidate_source = strict[strict["gene"].isin(SCAR_VALIDATION_SPECS)].copy()
         candidate_specs = SCAR_VALIDATION_SPECS
     else:
         higher_candidates = higher.assign(_abs_log2fc=higher["log2FC_case_vs_control"].abs()).sort_values(
-            ["fdr_bh", "_abs_log2fc"], ascending=[True, False]).head(3).drop(columns="_abs_log2fc").copy()
+            (["grade"] if use_limma else []) + ["fdr_bh", "_abs_log2fc"], ascending=([True] if use_limma else []) + [True, False]).head(3).drop(columns="_abs_log2fc").copy()
         lower_candidates = lower.assign(_abs_log2fc=lower["log2FC_case_vs_control"].abs()).sort_values(
-            ["fdr_bh", "_abs_log2fc"], ascending=[True, False]).head(3).drop(columns="_abs_log2fc").copy()
+            (["grade"] if use_limma else []) + ["fdr_bh", "_abs_log2fc"], ascending=([True] if use_limma else []) + [True, False]).head(3).drop(columns="_abs_log2fc").copy()
         higher_candidates["_panel"] = ["core", "core", "expanded"][:len(higher_candidates)]
         lower_candidates["_panel"] = ["core", "core", "expanded"][:len(lower_candidates)]
         candidate_source = pd.concat([higher_candidates, lower_candidates]).drop_duplicates("accession")
@@ -634,8 +745,10 @@ def main():
     for item in candidate_source.itertuples():
         priority, rationale, method, caveat = candidate_specs.get(item.gene, ("screen", "通用初筛", "Western blot或PRM", "需要独立样本验证"))
         values = lookup.reindex([item.accession]).iloc[0].astype(float)
-        case_values = np.log2(values[case].dropna()); control_values = np.log2(values[control].dropna())
+        case_values = to_log(values[case].dropna()); control_values = to_log(values[control].dropna())
         leave_one = [case_values.drop(index=column).mean() - control_values.mean() for column in case_values.index] if len(case_values) > 1 else [np.nan]
+        if use_limma:
+            leave_one = [item.loo_min, item.loo_max]
         candidate_rows.append({
             "priority": priority, "gene": item.gene, "accession": item.accession,
             "log2FC_case_vs_control": item.log2FC_case_vs_control, "case_control_fold_ratio": 2 ** item.log2FC_case_vs_control,
@@ -648,7 +761,8 @@ def main():
     if not candidate_table.empty:
         order = pd.Categorical(candidate_table["priority"], ["core", "expanded", "alternative", "screen"], ordered=True)
         candidate_table = candidate_table.assign(_order=order).sort_values(["_order", "fdr_bh"]).drop(columns="_order")
-    save_csv(candidate_table, tables / "candidate_validation_priorities.csv")
+    export_candidates = candidate_table.rename(columns=lambda c: c.replace("leave_one_case", "leave_one_unit")) if use_limma else candidate_table
+    save_csv(export_candidates, tables / "candidate_validation_priorities.csv")
 
     print("[7/7] Manifest and HTML report", flush=True)
     manifest = pd.DataFrame([
@@ -696,6 +810,8 @@ def main():
         "23_topic_pathways.png": "展示与所选专题相符的通路条目，用于定向理解而非重新检验。",
         "24_topic_protein_heatmap.png": "展示主题关键词匹配蛋白的样本模式；关键词匹配不是正式数据库分类。",
     }
+    if args.skip_enrichment:
+        manifest = manifest[~manifest.module.str.contains("enrichment",case=False) & ~manifest.file.str.startswith("23_")].copy()
     manifest["how_to_read"] = manifest["file"].map(guides)
     save_csv(manifest, output / "figure_manifest.csv")
 
@@ -858,21 +974,31 @@ def main():
             for item in complete_pathways.sort_values("p_value").itertuples()
         )
         complete_pathway_html = f"<p>共 {len(complete_pathways)} 条严格富集条目。相近名称可能来自不同数据库对同一蛋白模块的重复注释。</p><table class='full-pathway'><tr><th>方向</th><th>主题</th><th>数据库</th><th>通路/术语</th><th>校正后P</th><th>命中数</th><th>命中蛋白（log2FC, FDR）</th></tr>{pathway_rows_html}</table>"
+    if use_limma:
+        candidate_intro = "按严格差异、稳健性等级、FDR及效应量排序，各方向最多选取三个蛋白。"
+        category_explanation = "<p>核心与扩展面板表示验证顺序，A 至 D 级反映统计证据。配对时每次移除整对样本。</p>"
+    enrichment_card = f"{len(complete_pathways)}</b><br>严格富集条目"
+    if args.skip_enrichment:
+        enrichment_card = "—</b><br>未运行 ORA"
+        complete_pathway_html = "<p>未运行在线 ORA 或前缀分析。</p>"
+    if pathways is not None:
+        enrichment_card = f"{int((pathways.padj < args.fdr).sum())}</b><br>GSEA 显著基因集"
     overview = f"""
 <section class='reader-overview'><h2>研究问题与结果概览</h2>
 <p><b>科学问题：</b>{html.escape(declared_question)}</p><p><b>重点蛋白：</b>{html.escape(focus_proteins)}</p>
-<div class='result-cards'><div><b>{len(strict)}</b><br>严格差异蛋白</div><div><b>{len(higher)}</b><br>{html.escape(args.case_label)}升高</div><div><b>{len(lower)}</b><br>{html.escape(args.case_label)}降低</div><div><b>{len(complete_pathways)}</b><br>严格富集条目</div></div>
-<div class='reader-callout'><b>核心结论：</b>本比较提示 {html.escape(args.case_label)} 与 {html.escape(args.control_label)} 的蛋白丰度存在关联性差异。先从下方“完整通路—蛋白表”识别重复出现的主题，再回到差异蛋白与样本图确认方向和个体一致性；这不证明因果或通路活性。</div>
+<div class='result-cards'><div><b>{len(strict)}</b><br>严格差异蛋白</div><div><b>{len(higher)}</b><br>{html.escape(args.case_label)}升高</div><div><b>{len(lower)}</b><br>{html.escape(args.case_label)}降低</div><div><b>{enrichment_card}</div></div>
+<div class='reader-callout'><b>核心结论：</b>本比较提示 {html.escape(args.case_label)} 与 {html.escape(args.control_label)} 的蛋白丰度存在关联性差异。差异及富集结果不能证明因果关系或通路活性。</div>
 <h3>完整严格通路—蛋白证据表</h3>{complete_pathway_html}
 </section><section class='technical-annex'><h2>完整 QC、差异、图件与验证建议</h2></section>"""
     figure_html = "".join(f"<section class='figure'><h3>{row.file}</h3><p><b>怎么看：</b>{html.escape(row.how_to_read)}</p><p><b>本图范围：</b>{html.escape(row.scope)}</p><img src='figures/{row.file}'></section>" for row in manifest.itertuples())
 
+    scale_note = "线性强度，零值按缺失处理后取 log2" if args.input_scale == "linear" else "已取 log2，保留零值与负值"
     report = f"""<!doctype html><meta charset='utf-8'><title>蛋白组学分析报告</title><style>body{{font-family:Arial,'Microsoft YaHei';max-width:1100px;margin:40px auto;line-height:1.75;color:#222}}img{{max-width:100%;margin:12px 0}}.warn{{background:#fff3cd;padding:14px;border-left:5px solid #e0a800}}.note{{background:#eef6ff;padding:14px;border-left:5px solid #4472C4}}.priority{{background:#f4f8f1;padding:16px;border-left:5px solid #70ad47;font-size:1.05em}}table{{border-collapse:collapse;width:100%;margin:14px 0 24px}}td,th{{padding:9px 11px;border:1px solid #ddd;text-align:left;vertical-align:top}}th{{background:#f3f3f3}}.figure{{margin:30px 0;padding-top:8px;border-top:1px solid #ddd}}code{{background:#f2f2f2;padding:2px 5px}}.reader-overview{{background:#f5f8fb;padding:22px;margin:24px 0}}.result-cards{{display:flex;gap:12px;flex-wrap:wrap}}.result-cards div{{background:#fff;padding:12px;min-width:130px;border:1px solid #d9e1ea}}.result-cards b{{font-size:24px;color:#2563a6}}.reader-callout{{background:#eefaf4;border-left:5px solid #18794e;padding:14px;margin:18px 0}}.full-pathway{{display:block;overflow:auto;max-height:650px;font-size:12px}}.technical-annex{{border-top:5px solid #173b63;margin-top:40px;padding-top:12px}}</style>
 <h1>蛋白组学分析报告</h1><p>生成日期：{date.today()}；比较：{html.escape(args.case_label)} vs {html.escape(args.control_label)}。</p>
 {overview}
 <h2>一、先看懂核心概念</h2><ul><li><b>蛋白丰度</b>：质谱对某个蛋白相对含量的估计值。本报告比较的是组间相对变化，不是每个细胞中的绝对分子数。</li><li><b>log2FC</b>：大于0表示病例组更高，小于0表示病例组更低；log2FC=1约等于2倍，-1约等于一半。</li><li><b>P值</b>：在“实际没有组间差异”的假设下，观察到当前或更极端结果的概率；它不是“结论出错的概率”。</li><li><b>BH FDR</b>：对同时检验大量蛋白造成的假阳性进行校正；FDR&lt;0.05是本报告的统计显著标准。</li><li><b>严格差异</b>：同时满足FDR&lt;{args.fdr}和|log2FC|≥{args.log2fc}。FDR-only与排序通路属于探索层，不能替代严格层。</li><li><b>PCA</b>：把上千个蛋白的整体差异压缩到两个主要坐标。点靠近表示整体蛋白谱相似，但PCA本身不提供显著性检验。</li><li><b>热图Z分数</b>：表示某个蛋白在各样本间相对高低。红色通常表示高于该蛋白自身平均水平，蓝色表示低于自身平均水平；不能用颜色比较两个不同蛋白的绝对丰度。</li></ul>
 <h3>通路数据库和富集分析是什么？</h3><table><tr><th>术语</th><th>新手解释</th></tr><tr><td>GO-BP</td><td>Biological Process，描述蛋白参与的生物过程，例如伤口愈合、角化或细胞黏附。</td></tr><tr><td>GO-MF</td><td>Molecular Function，描述蛋白具有的分子功能，例如酶活性或结构分子活性。</td></tr><tr><td>GO-CC</td><td>Cellular Component，描述蛋白通常位于哪里，例如细胞外基质、细胞膜或中间丝。</td></tr><tr><td>KEGG</td><td>以通路图组织基因和蛋白，常用于代谢与信号通路解释。</td></tr><tr><td>Reactome</td><td>人工整理的反应和通路数据库，往往比宽泛GO条目更接近具体生物事件。</td></tr><tr><td>ORA富集</td><td>检验差异蛋白是否在某通路中出现得比背景预期更多；结果受差异蛋白数量和背景集合影响。</td></tr><tr><td>ranked-prefix</td><td>按完整统计排名分别观察升高端和降低端的前10%、20%、30%，用于发现不一定跨过严格阈值的整体趋势；不是经典GSEA。</td></tr></table>
-<h2>二、研究设计与结果概览</h2><table><tr><th>项目</th><th>数量</th></tr><tr><td>输入蛋白记录</td><td>{len(raw)}</td></tr><tr><td>进入统计检验</td><td>{len(result)}</td></tr><tr><td>因鉴定质量或缺失被排除</td><td>{len(excluded)}</td></tr><tr><td>FDR显著蛋白</td><td>{len(fdr_table)}</td></tr><tr><td>严格差异蛋白</td><td>{len(strict)}</td></tr><tr><td>严格升高 / 降低</td><td>{len(higher)} / {len(lower)}</td></tr></table>
+<h2>二、研究设计与结果概览</h2><p>输入为{scale_note}。实验组至少检出 {min_case} 例，对照组至少检出 {min_control} 例。{model_name}，仅调整列出的设计项。两组组内方差均为零的蛋白已排除。</p><table><tr><th>项目</th><th>数量</th></tr><tr><td>输入蛋白记录</td><td>{len(raw)}</td></tr><tr><td>进入统计检验</td><td>{len(result)}</td></tr><tr><td>因鉴定质量、缺失或零方差被排除</td><td>{len(excluded)}</td></tr><tr><td>FDR显著蛋白</td><td>{len(fdr_table)}</td></tr><tr><td>严格差异蛋白</td><td>{len(strict)}</td></tr><tr><td>严格升高 / 降低</td><td>{len(higher)} / {len(lower)}</td></tr></table>
 <div class='note'><b>如何理解：</b>“进入统计检验”代表这些蛋白在两组中有足够数据；未显著不等于没有任何变化，只表示当前样本量和波动下证据不足。</div>
 <h2>三、样本质量和分组关系</h2><p>缺失率最高的样本为 <b>{html.escape(str(worst['sample']))}</b>（{worst['missing_percent']:.1f}%）。缺失率超过30%的样本：{html.escape(warning)}。</p><p>PCA中两组质心距离为 {centroid_distance:.2f}，约为平均组内离散距离的 {separation_ratio:.2f} 倍。距离本组质心最远的样本为 <b>{html.escape(farthest_sample)}</b>（{html.escape(farthest_group)}组）；这只是复核提示，不能据此自动删除。</p><p>组内中位相关性：{html.escape(args.case_label)}={case_corr:.3f}，{html.escape(args.control_label)}={control_corr:.3f}；组间中位相关性={between_corr:.3f}。组内相关高于组间相关通常支持分组差异，但仍应结合PCA、缺失率和临床信息判断。</p>
 <h2>四、关键差异蛋白</h2><p>统计证据靠前的升高蛋白包括：<b>{html.escape(higher_names)}</b>；降低蛋白包括：<b>{html.escape(lower_names)}</b>。主要生物过程为便于阅读的宽泛功能归类，不代表单一蛋白只参与该过程。这些蛋白与分组相关，但本分析不能证明其导致疾病。</p><h3>升高蛋白</h3><table><tr><th>蛋白/基因</th><th>主要生物过程</th><th>log2FC</th><th>病例/对照倍数</th><th>BH FDR</th><th>描述</th></tr>{protein_rows(higher)}</table><h3>降低蛋白</h3><table><tr><th>蛋白/基因</th><th>主要生物过程</th><th>log2FC</th><th>病例/对照倍数</th><th>BH FDR</th><th>描述</th></tr>{protein_rows(lower)}</table>
@@ -918,12 +1044,24 @@ def main():
 <h2>Research question</h2><p>{html.escape(declared_question)}</p>
 <div class='card'><b>{len(result)}</b><br>tested proteins</div><div class='card'><b>{len(fdr_table)}</b><br>FDR-significant proteins</div><div class='card'><b>{len(strict)}</b><br>strict differential proteins</div><div class='card'><b>{len(higher)} / {len(lower)}</b><br>higher / lower in {html.escape(args.case_label)}</div>
 <h2>Plain-language interpretation</h2><p>Protein abundance is a mass-spectrometry estimate of relative protein amount. A positive log2 fold change (log2FC) means higher abundance in {html.escape(args.case_label)}; +1 is approximately a two-fold increase. P values are adjusted with Benjamini–Hochberg false discovery rate (FDR). Strict differential proteins pass FDR &lt; {args.fdr} and |log2FC| ≥ {args.log2fc}; FDR-only and ranked-prefix analyses are exploratory layers.</p>
-<h2>Study design, filters, and quality control</h2><table><tr><th>Item</th><th>Value</th></tr><tr><td>Input records</td><td>{len(raw)}</td></tr><tr><td>Tested proteins</td><td>{len(result)}</td></tr><tr><td>Excluded records</td><td>{len(excluded)}</td></tr><tr><td>Case / control samples</td><td>{len(case)} / {len(control)}</td></tr><tr><td>Model</td><td>Independent-samples Welch t test on log2 abundance; BH FDR correction</td></tr><tr><td>Observation filter</td><td>At least {args.min_observed} observed samples in each group</td></tr></table><p>Highest missingness: <b>{html.escape(str(worst['sample']))}</b> ({worst['missing_percent']:.1f}%). Samples above 30% missingness: {html.escape(warning)}. PCA centroid separation / mean within-group distance: {separation_ratio:.2f}. This flags heterogeneity; no sample is removed automatically.</p>
+<h2>Study design, filters, and quality control</h2><table><tr><th>Item</th><th>Value</th></tr><tr><td>Input records</td><td>{len(raw)}</td></tr><tr><td>Tested proteins</td><td>{len(result)}</td></tr><tr><td>Excluded records</td><td>{len(excluded)}</td></tr><tr><td>Case / control samples</td><td>{len(case)} / {len(control)}</td></tr><tr><td>Model</td><td>{model_name} on log2 abundance; BH FDR correction</td></tr><tr><td>Observation filter</td><td>Case ≥ {min_case}, control ≥ {min_control}. Input scale {args.input_scale}. Only listed design terms are included.</td></tr></table><p>Highest missingness: <b>{html.escape(str(worst['sample']))}</b> ({worst['missing_percent']:.1f}%). Samples above 30% missingness: {html.escape(warning)}. PCA centroid separation / mean within-group distance: {separation_ratio:.2f}. This flags heterogeneity; no sample is removed automatically.</p>
 <h2>Key strict differential proteins</h2><h3>Higher in {html.escape(args.case_label)}</h3><table><tr><th>Gene</th><th>log2FC</th><th>Case/control ratio</th><th>BH FDR</th><th>Observed case/control</th></tr>{english_protein_rows(higher)}</table><h3>Lower in {html.escape(args.case_label)}</h3><table><tr><th>Gene</th><th>log2FC</th><th>Case/control ratio</th><th>BH FDR</th><th>Observed case/control</th></tr>{english_protein_rows(lower)}</table>
 <h2>Pathway evidence</h2><p>GO Biological Process/Molecular Function/Cellular Component, KEGG, and Reactome over-representation analyses use all tested mapped proteins as the background. Enrichment is hypothesis-generating: database membership does not demonstrate pathway activity or causality.</p><table><tr><th>Direction</th><th>Database</th><th>Term</th><th>Adjusted P</th><th>Matched proteins</th></tr>{''.join(english_pathway_rows) or "<tr><td colspan='5'>No strict ORA terms returned.</td></tr>"}</table><p>Complete higher/lower, exploratory, and ranked-prefix tables are in <code>tables/</code>. Ranked-prefix analysis examines the leading 10%, 20%, and 30% of each signed ranking direction; it is not permutation-based GSEA.</p>
 <h2>Candidate validation priorities</h2><p>Priorities combine strict statistical evidence, effect size, observed values, within-group consistency, leave-one-case-out direction stability, and complementary biological coverage. They are not proven drivers, biomarkers, or therapeutic targets.</p><table><tr><th>Priority</th><th>Gene</th><th>log2FC</th><th>Case/control ratio</th><th>BH FDR</th><th>Leave-one-case-out log2FC</th></tr>{''.join(english_candidate_rows) or "<tr><td colspan='6'>No automatic strict-tier candidates.</td></tr>"}</table><p>For tissue material, verify spatial localization with IHC/IF and confirm abundance by Western blot or targeted MS where appropriate. Standardize anatomical region, sampling depth, tumor/stromal content, necrosis, and blood contamination; bulk proteomics does not estimate cell fractions.</p>
 <h2>Figures and how to read them</h2><p>QC figures show quantified proteins, missingness, abundance distributions, coefficient of variation, sample correlation, PCA, and clustering. Differential figures show the volcano plot, MA plot, count summary, and top-50 heatmap. In heatmaps, colors are row-wise Z scores and cannot compare absolute abundance between proteins. Enrichment plots display at most 15 terms per direction for individual databases and 10 per direction in combined views; the full tables are retained in CSV.</p>{english_figure_html}
-<h2>Limitations</h2><div class='warn'>This analysis supports associations between protein abundance and group membership. It does not establish causality, clinical utility, therapeutic efficacy, cell-type composition, or PTM-site regulation. The model does not adjust for pairing, batch, covariates, or repeated measures. Independent biological validation is required.</div>"""
+<h2>Limitations</h2><div class='warn'>This analysis supports associations between protein abundance and group membership. It does not establish causality, clinical utility, therapeutic efficacy, cell-type composition, or PTM-site regulation. Only specified model terms are adjusted. Independent biological validation is required.</div>"""
+    if use_limma:
+        report = report.replace("单个病例样本","单个独立单位").replace("单个病例","单个独立单位").replace("leave-one-case-out","leave-one-unit-out").replace("Leave-one-case-out","Leave-one-unit-out")
+        extra = advanced.appendix(args, tables, result, pathways)
+        if args.report_language == "zh":
+            if args.skip_enrichment:
+                report = report.replace("<h3>完整严格通路—蛋白证据表</h3>", "")
+                start = report.index("<h2>五、关键通路")
+                end = report.index("<h2>六、专题分析", start)
+                report = report[:start] + "<h2>五、通路分析范围</h2>" + complete_pathway_html + report[end:]
+            report = report.replace("</section><section class='technical-annex'>", extra + "</section><section class='technical-annex'>", 1)
+        else:
+            report += extra
     (output / "report.html").write_text(report, encoding="utf-8")
     print(f"Done: {output}", flush=True)
 
