@@ -10,6 +10,8 @@ The workflow accepts CSV, TSV, XLSX, Proteome Discoverer and MaxQuant tables. Ea
 
 ## Discovery and validation
 
+See [v0.6.0 statistical review](proteomics/references/precision.md) for sensitivity, design, clinical and independent replication analyses.
+
 See [v0.5.0 instructions](proteomics/references/discovery.md) for independent cohort comparison, signed WGCNA, expanded human PubMed searches, weighted evidence profiles and automated audits.
 
 ## Interactive evidence report

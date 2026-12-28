@@ -32,14 +32,16 @@ Require a protein-level quantitative matrix and sample metadata containing `samp
 - Resolve sample IDs exactly and report unmatched records. Never silently drop samples.
 - If only `.raw`, `.mzML`, `.mzXML`, `.mgf`, `.wiff`, or `.d` acquisition files are supplied, stop before differential analysis and run [scripts/plan_raw_reprocessing.py](scripts/plan_raw_reprocessing.py) to create a raw-file inventory, sample-sheet template, reviewed DDA/DIA parameter handoff, manifest, and downstream matrix-analysis command. Do not execute a search or infer DDA/DIA, instrument tolerances, FASTA release, enzyme specificity, modifications, spectral-library choice, or match-between-runs policy without verified study metadata and user approval.
 - Treat technical fractions and enrichment layers separately. Never pool incompatible abundance scales.
-- For a full v0.5.0 run with metadata use `--model limma` and [advanced design instructions](references/advanced-model.md). Select one prespecified contrast at a time. Pass verified factors and continuous covariates explicitly. Require `--paired` for matched pairs. The CLI retains Welch for legacy independent contrasts. Never silently fall back to Welch for a complex design.
+- For a full v0.6.0 run with metadata use `--model limma` and [advanced design instructions](references/advanced-model.md). Select one prespecified contrast at a time. Pass verified factors and continuous covariates explicitly. Require `--paired` for matched pairs. The CLI retains Welch for legacy independent contrasts. Never silently fall back to Welch for a complex design.
 - Include 50/70/90% filter sensitivity, low-tail substitution stress, leave-one-unit-out direction and A–D internal evidence grades. Show the reason for grade B before dropping an interesting candidate. Keep the primary analysis separate.
 - Use paired models only when pairing is proven by `patient_id`; otherwise use an unpaired model and state the limitation.
 - Stop a contrast when there are fewer than three biological samples per group, group and batch are perfectly confounded, or all retained proteins are missing in a group.
 
 ## 研究发现与交叉验证
 
-For full v0.5.0, external replication, WGCNA, expanded literature, scoring or report auditing, follow [discovery workflow](references/discovery.md). Use [cohort search](scripts/cohort_search.py), [expanded PubMed](scripts/deep_literature.py) and [final integration](scripts/discovery.py) after the base limma analysis. Finish any optional STRING step first. Deliver linked discovery and statistics pages. Report sample-size skips, incomplete searches, contradictory evidence, coverage and audit failures. Do not score unmatched cohorts as independent replication. Keep the original outputs intact.
+For full v0.6.0 runs include the precision config in [statistical review](references/precision.md) before discovery. Check missingness, stability and available design, batch, clinical and replication evidence. Document skipped analyses.
+
+For full v0.6.0, external replication, WGCNA, expanded literature, scoring or report auditing, follow [discovery workflow](references/discovery.md). Use [cohort search](scripts/cohort_search.py), [expanded PubMed](scripts/deep_literature.py) and [final integration](scripts/discovery.py) after the base limma analysis. Finish any optional STRING step first. Deliver linked discovery and statistics pages. Report sample-size skips, incomplete searches, contradictory evidence, coverage and audit failures. Do not score unmatched cohorts as independent replication. Keep the original outputs intact.
 
 ## 通用核心分析
 
@@ -149,3 +151,7 @@ Write the Chinese report for a beginning student as well as an experienced analy
 Show at most Top 15 terms per direction in each database-specific plot and Top 10 per direction in a combined multi-database plot. Preserve all significant terms in CSV and state the display limit in the report and figure guide.
 
 Use cautious language such as “提示相关” or “与……一致.” Do not claim causality, diagnostic value, therapeutic efficacy, cell-composition changes, or PTM-site changes without the required evidence.
+
+## 联合分析输出接口 1.0
+
+使用 --metadata 运行后，analysis_parameters.json 记录效应、标识、样本表指纹与相关矩阵尺度。tables/joint_samples.csv 保留筛选后的样本元数据，patient_id 映射为 donor_id。输入需保留经核实的去标识供者、样本条码、批次和临床分类字段。仅在 limma 输出完整对数矩阵、供者一对一且组间独立时启用 multiomics-joint 的 matched 模式。无配对依据时使用 effects_only。不要把组学间同供者误设为组间配对。

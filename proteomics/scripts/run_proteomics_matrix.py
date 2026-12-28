@@ -26,7 +26,7 @@ from statsmodels.stats.multitest import multipletests
 
 
 SOURCES = ["GO:BP", "GO:MF", "GO:CC", "KEGG", "REAC"]
-SCRIPT_VERSION = "0.5.0"
+SCRIPT_VERSION = "0.6.0"
 SOURCE_FILES = {"GO:BP": "go_bp", "GO:MF": "go_mf", "GO:CC": "go_cc", "KEGG": "kegg", "REAC": "reactome"}
 TOPIC_PATTERNS = {
     "ecm": r"extracellular matrix|collagen|matrisome|fibrosis|proteoglycan|focal adhesion|wound",
@@ -458,7 +458,18 @@ def main():
     audit.loc[pass_identification & ~observed, "exclusion_reason"] += "insufficient_group_observations;"
     constant = audit[case].nunique(axis=1).eq(1) & audit[control].nunique(axis=1).eq(1)
     audit.loc[pass_identification & observed & constant, "exclusion_reason"] += "zero_variance_both_groups;"
-    (output / "analysis_parameters.json").write_text(json.dumps(cache_parameters, indent=2))
+    contract = dict(cache_parameters, joint_schema="1.0", identifier_type="SYMBOL",
+                    feature_key="accession", effect_definition="case minus control log2FC",
+                    correlation_scale="log2" if use_limma else None)
+    if args.metadata:
+        joint_samples = metadata.set_index("sample_id").loc[abundance].reset_index()
+        if "patient_id" in joint_samples:
+            if "donor_id" in joint_samples and not joint_samples.donor_id.equals(joint_samples.patient_id):
+                raise ValueError("Conflicting patient and donor identifiers")
+            joint_samples["donor_id"] = joint_samples.patient_id
+        joint_samples.to_csv(tables / "joint_samples.csv", index=False)
+        contract["joint_samples_sha256"] = hashlib.sha256((tables / "joint_samples.csv").read_bytes()).hexdigest()
+    (output / "analysis_parameters.json").write_text(json.dumps(contract, indent=2))
     if use_limma:
         eligible = pass_identification & ~constant
         matrix = to_log(audit.loc[eligible, abundance])

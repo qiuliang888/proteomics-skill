@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.0
+
+Add missingness sensitivity, multi-group and repeated designs, batch review, clinical associations, bootstrap stability and independent replication with heterogeneity. Preserve Joint schema 1.0.
+
 ## 0.5.0
 
 - Screen PRIDE and compare externally documented cohorts with eligibility and duplicate checks.

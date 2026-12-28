@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 title: "Proteomics Analysis Skill"
 type: software
-version: 0.5.0
+version: 0.6.0
 license: MIT
 abstract: "A reproducible two-group quantitative proteomics workflow with QC, differential abundance, enrichment, and Chinese HTML reporting."
 authors:

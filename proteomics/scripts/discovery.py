@@ -193,7 +193,7 @@ def render(out,cfg,main,scores,cross,lit,refs):
     shortlist=scores[scores.gene.isin(lit.gene)]
     page=f"""<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{e(cfg['title'])} · 研究复核</title><style>body{{margin:auto;padding:4%;max-width:1100px;background:#f4f7f6;color:#173542;font:16px/1.8 system-ui}}header,section{{background:white;padding:22px;margin:16px 0;border-radius:14px}}header{{background:#113842;color:white}}a{{color:#087063}}header a{{color:#a0efda}}img{{display:block;width:100%;margin:16px auto}}.scroll{{overflow:auto;max-height:420px}}table{{width:100%;font-size:14px;border-collapse:collapse;text-align:left}}th,td{{padding:7px;border:1px solid #d5e1df}}th{{position:sticky;top:0;background:#dcedeb}}input{{padding:10px;margin-bottom:12px}}</style>
-<header>PROTEOMICS 0.5.0　/　{e(cfg['study'])}<h1>{e(cfg['title'])}</h1>
+<header>PROTEOMICS 0.6.0　/　{e(cfg['study'])}<h1>{e(cfg['title'])}</h1>
 {status.n} 份样本　·　{len(main)} 个受检蛋白　·　{len(scores)} 个严格差异　·　{(scores.grade=='A').sum()} 个 A 级<br>
 <a href="report.html">统计报告</a>　<a href="tables/audit.csv">自动审计</a>　<a href="tables/scores.csv">完整评分</a></header>
 <section><h2>01　外部证据</h2>{sources}
@@ -230,9 +230,12 @@ def run(out,config,only_audit=False):
         lit,refs=review(t,cfg,base)
         scores=score(main,cross,lit,t,cfg,base)
         render(out,cfg,main,scores,cross,lit,refs)
-        (out/'discovery.json').write_text(json.dumps(dict(config=cfg,config_hash=sha(config),version='0.5.0',
+        if cfg.get('precision'):
+            from precision import build
+            build(out,cfg,base)
+        (out/'discovery.json').write_text(json.dumps(dict(config=cfg,config_hash=sha(config),version='0.6.0',
             review_hash=sha(base/cfg['review']) if cfg.get('review') else None,
-            outputs={str(f.relative_to(out)):sha(f) for f in out.rglob('*') if f.is_file() and f.suffix in ('.csv','.png','.html') and f.name!='audit.csv'}),ensure_ascii=False,indent=2))
+            outputs={str(f.relative_to(out)):sha(f) for f in out.rglob('*') if f.is_file() and (f.suffix in ('.csv','.png','.html') or f.name=='summary.json') and f.name!='audit.csv'}),ensure_ascii=False,indent=2))
     print(cfg['study'],audit(out,cfg,base),'checks passed')
 
 

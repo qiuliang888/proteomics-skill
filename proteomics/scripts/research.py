@@ -15,7 +15,7 @@ from xml.etree import ElementTree as ET
 import pandas as pd
 
 NCBI = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 
 class Source:
@@ -174,6 +174,7 @@ def main():
     parser.add_argument("--disease",required=True)
     parser.add_argument("--focus",required=True)
     parser.add_argument("--taxon",type=int,required=True)
+    parser.add_argument("--network-limit",type=int,help="Include priority genes first, then grade and FDR (1 to 500)")
     parser.add_argument("--online",action="store_true")
     parser.add_argument("--review",type=Path)
     parser.add_argument("--label",default="Proteomics")
@@ -191,6 +192,13 @@ def main():
     df = strict.sort_values(["grade","fdr_bh"]).copy()
     df["gene"] = df.gene.str.upper()
     df = df[df.gene.str.fullmatch(r"[A-Z0-9][A-Z0-9_.-]*")].drop_duplicates("gene")
+    available=len(df)
+    if args.network_limit is not None:
+        if not 1<=args.network_limit<=500:
+            parser.error("Invalid network limit")
+        shortlist=pd.read_csv(tables/"candidate_validation_priorities.csv").gene.str.upper()
+        df=df.assign(priority=df.gene.isin(shortlist)).sort_values(
+            ["priority","grade","fdr_bh","gene"],ascending=[False,True,True,True]).head(args.network_limit)
     genes = df.gene.tolist()
     if len(genes)>500:
         parser.error("STRING GET limited to 500 symbols; select a prespecified smaller contrast")
@@ -206,7 +214,7 @@ def main():
     pd.DataFrame(evidence).to_csv(tables/"novelty.csv",index=False)
     pd.DataFrame(records,columns=["gene","matched","pmid","title","journal","year","doi","publication_types","url","scope","reason"]).to_csv(tables/"pubmed.csv",index=False)
     manifest = dict(label=args.label,version=VERSION,taxon=args.taxon,disease=args.disease,focus=args.focus,
-                    sources=source.log,excluded_edges=len(rejected),strict_rows=len(strict))
+                    sources=source.log,excluded_edges=len(rejected),strict_rows=len(strict),network_genes=len(genes),available_symbols=available,limit=args.network_limit)
     (out/"research.json").write_text(json.dumps(manifest,ensure_ascii=False,indent=2))
     from dashboard import render
     render(out,df,edges,evidence,records,params,manifest)

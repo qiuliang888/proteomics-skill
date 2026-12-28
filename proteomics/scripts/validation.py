@@ -158,6 +158,9 @@ def audit(out,config,base):
     checks['rank_contradictions']=scores.loc[scores.hold,'rank_in_profile'].isna().all()
     checks['literature_ids']=set(read('reviewed_literature').pmid)==set(read('literature_records').pmid)
     checks['output_hashes']=all(sha(out/f)==digest for f,digest in json.loads((out/'discovery.json').read_text())['outputs'].items())
+    if config.get('precision'):
+        from precision import verify
+        checks.update(verify(out,config,base))
     report=pd.DataFrame({'check':list(checks),'passed':list(checks.values())})
     report.to_csv(t/'audit.csv',index=False)
     if not all(checks.values()):

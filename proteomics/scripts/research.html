@@ -23,7 +23,7 @@ const btn=g=>'<button data-g="'+esc(g)+'">'+esc(g)+'</button>', table=(head,rows
 $('label').textContent=D.meta.label+'   /   PROTEOMICS   ·   '+D.meta.version;
 $('contrast').textContent=D.params.case_label+'  vs  '+D.params.control_label;
 $('cards').innerHTML=[['严格差异记录',D.meta.strict_rows],['高置信关联 ≥ 0.70',D.edges.filter(e=>e.score>=.7).length],['文献筛查候选',D.ev.length],['唯一 PMID',new Set(D.refs.map(r=>r.pmid)).size]].map(([k,v])=>'<div class="card"><small>'+k+'</small><b>'+v+'</b></div>').join('');
-$('stamp').textContent='STRING · PubMed  /  UTC '+(D.meta.sources[0]?.utc.slice(0,10)||'—')+'  /  仅纳入严格差异集内符号匹配的边。';
+$('stamp').textContent='STRING · PubMed  /  UTC '+(D.meta.sources[0]?.utc.slice(0,10)||'—')+'  /  网络纳入 '+D.nodes.length+' 个符号，严格集可用 '+(D.meta.available_symbols??D.nodes.length)+' 个。仅纳入符号匹配的边，限额时先纳入优先候选，再按等级与 FDR 排序。';
 $('terms').textContent=D.meta.disease+'  ×  '+D.meta.focus;
 $('novel').innerHTML=table(['候选','等级','疾病','专题','复核专题','相关','排除','度 ≥0.70','建议'],D.ev.map(r=>[btn(r.gene),esc(r.grade),esc(r.broad),esc(r.specific),r.focus,r.related,r.exclude,r.degree_700,esc(r.priority)]));
 $('queries').innerHTML=D.ev.map(r=>'<p><code>'+esc(r.specific_query)+'</code></p>').join('');
